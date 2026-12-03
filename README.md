@@ -47,7 +47,7 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 打开 <http://localhost:8000/docs>，按标签分组操作；或直接用脚本：
 
 ```bash
-bash scripts/smoke.sh                 # 自动等待服务并跑 27 项端到端断言
+bash scripts/smoke.sh                 # 自动等待服务并跑 43 项端到端断言（含删源原子性）
 # 或： python3 scripts/smoke.py
 ```
 
@@ -96,14 +96,46 @@ curl -s -X DELETE $B/api/drill/faults
 | `GET /api/inventory[?slot=N]` | **同点清点全部（或单个）已跟踪槽**，返回快照信封 |
 | `GET /api/inventory/slots/{slot}` | 单槽同点清点 |
 | `POST /api/migration/replicate` | 复制单键 源→目标（不删源，幂等） |
-| `POST /api/migration/delete-source` | 删源单键；目标无键 → `409 target_key_missing`；可选 `require_value_match` |
+| `POST /api/migration/delete-source` | 删源单键；目标无键 → `409 target_key_missing`；可选 `require_value_match`；**源删/版本/成功流水/槽位切换原子入账，台账失败可重试、重复提交幂等** |
 | `POST /api/slots/{slot}/replicate` | 整槽复制源端全部键 |
-| `POST /api/slots/{slot}/delete-source` | 整槽逐键守卫删源，未满足者列入 `blocked` |
+| `POST /api/slots/{slot}/delete-source` | 整槽逐键守卫删源，未满足者列入 `blocked`（每键独立原子，中断后可整槽重试） |
 | `POST /api/drill/reset` | 清空库存/台账/故障并重新灌入 21 个样例键（17 个槽） |
 | `POST /api/drill/seed` | 幂等补齐样例键 |
 | `POST /api/drill/keys` | 追加自定义样例键（自动 CRC16 算槽并登记） |
-| `GET/POST/DELETE /api/drill/faults` | 查看/注入/解除“库存无法核实”故障（待查） |
+| `GET/POST/DELETE /api/drill/faults` | 查看/注入/解除故障：库存读故障（待查）与**台账写故障（`scope=ledger`，验证删源原子性）** |
 | `GET /api/audit/events` | 复制、删源、守卫拦截、故障注入的审计流水 |
+
+## 删源的原子性是怎么保证的（三阶段协调事务）
+
+三个 SQLite 文件（node-a、node-b、control）无法用单条数据库事务覆盖，删源改用
+**台账里的持久化删源意向（`delete_journal` 表）做协调者**，每个键一次删源分三阶段：
+
+1. **阶段一·意向落盘**：先在台账写一条 `pending` 意向并提交。台账不可写时在触碰源键
+   之前就报错（`503 ledger_unavailable`），源键、槽位状态、版本、成功流水全部原样保留。
+2. **阶段二·源端删除**：删除 node-a 上的键（SQLite 单库原子事务）。删除失败则撤销意向，
+   回到完整提交前状态。
+3. **阶段三·台账入账**：在台账的**单个事务**里同时完成 版本 +1、（槽内最后一个源键时）
+   槽位切换 `target_owned`、意向转 `committed`、写一条 `delete_source/deleted` 成功流水。
+   任一步失败整体回滚，意向保持 `pending`。
+
+保证的性质：
+
+- **一起生效**：源端删除、版本递增、成功流水同生共死；删的是槽内最后一个源键时，
+  槽位切换也在同一事务入账，不会出现“键没了但槽还挂在源端”。
+- **失败可重试**：台账写入失败接口报错且现场完整，故障解除后原样重试即可。
+- **重启可恢复**：服务启动时扫描 `pending` 意向——源键还在就撤销（提交前），
+  源键已删就幂等补入账（提交后）。每个键重启后只可能处于完整的提交前/提交后状态。
+- **重复提交只记一次**：意向主键保证成功流水唯一；对已提交的删源再次调用，返回
+  `outcome=already_deleted` 的幂等回放，不新增版本与流水。
+- **规则不变**：目标键检查（409）、单键可选 `require_value_match` 值校验、
+  整槽逐键处理（未满足者进 `blocked`）全部保留。
+
+台账故障演练（`POST /api/drill/faults`）：
+
+- `{"scope":"ledger","mode":"block_write"}`：台账持续写失败，删源在阶段一被拒、
+  现场完整保留；`DELETE /api/drill/faults` 解除后重试成功。
+- `{"scope":"ledger","mode":"fail_commit"}`：仅让下一次删源的阶段三提交失败一次
+  （模拟提交途中掉电/退出），用于验证重启恢复与幂等续做。
 
 ## 同点时点是怎么保证的
 
@@ -123,9 +155,48 @@ curl -s -X DELETE $B/api/drill/faults
 
 ```bash
 pip install -r requirements-dev.txt
-pytest tests/ -v          # 27 个用例：算法、流程、守卫、待查、并发交错、冒烟子进程
-bash scripts/smoke.sh     # 对已启动服务的 27 项端到端断言
-ruff check app tests scripts/smoke.py   # lint（B008 为 FastAPI Depends 惯用法，已配置忽略）
+pytest tests/ -v          # 38 个用例：算法、流程、守卫、待查、并发交错、删源原子性/崩溃恢复、冒烟子进程
+bash scripts/smoke.sh     # 对已启动服务的 43 项端到端断言
+ruff check app tests scripts/smoke.py scripts/crash_driver.py   # lint（B008 为 FastAPI Depends 惯用法，已配置忽略）
 ```
+
+### 删源原子性手工验证（台账失败重试 + 提交中断恢复）
+
+```bash
+B=http://localhost:8000
+curl -s -X POST $B/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST $B/api/slots/4877/replicate
+# 删到槽内只剩 meta 一个源键（最后一键删除时应连同槽位切换一起入账）
+for k in items payment shipping; do
+  curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+    -d "{\"key\":\"order:{batch-001}:$k\"}" >/dev/null
+done
+
+# 1) 台账持续写故障：删源 503，源键/版本/槽位/流水全保留
+curl -s -X POST $B/api/drill/faults -H 'Content-Type: application/json' \
+  -d '{"scope":"ledger","mode":"block_write"}'
+curl -s -i -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'   # 503 ledger_unavailable
+curl -s -X DELETE $B/api/drill/faults
+curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'   # 解除后重试成功
+
+# 2) 一次性提交失败：模拟提交途中退出，重试幂等续做，成功流水只一条
+curl -s -X POST $B/api/drill/reset -H 'Content-Type: application/json' -d '{}'
+curl -s -X POST $B/api/migration/replicate -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'
+curl -s -X POST $B/api/drill/faults -H 'Content-Type: application/json' \
+  -d '{"scope":"ledger","mode":"fail_commit"}'
+curl -s -i -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'   # 503（源删已落盘、台账未入账）
+curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'   # 续做成功
+curl -s -X POST $B/api/migration/delete-source -H 'Content-Type: application/json' \
+  -d '{"key":"order:{batch-001}:meta"}'   # already_deleted，幂等回放
+```
+
+> 进程在提交中途被杀死（`DRILL_CRASH_POINT=after_intention|after_source_delete`，
+> 见 `scripts/crash_driver.py`）后重启，服务在启动时自动收敛 `pending` 意向；
+> 对应自动化用例见 `tests/test_delete_atomicity.py`。
 
 详细实现说明、实测结果与未完成项见 **[DELIVERY.md](DELIVERY.md)**。

@@ -28,8 +28,16 @@ class AddKeyRequest(BaseModel):
 
 
 class FaultRequest(BaseModel):
-    scope: Literal["slot", "node"] = Field(..., description="故障注入范围：单槽或整个节点")
-    mode: Literal["block_read", "clear"] = Field(..., description="block_read=制造无法核实；clear=解除")
+    scope: Literal["slot", "node", "ledger"] = Field(
+        ..., description="故障注入范围：单槽、整个节点，或台账（control.sqlite3）写入"
+    )
+    mode: Literal["block_read", "block_write", "fail_commit", "clear"] = Field(
+        ...,
+        description=(
+            "block_read=库存无法核实；block_write=台账写入持续失败（删源须保留现场可重试）；"
+            "fail_commit=仅让下一次删源台账提交失败一次（模拟提交中断）；clear=解除"
+        ),
+    )
     slot: int | None = Field(default=None, ge=0, le=16383, description="scope=slot 时必填")
     node: Literal["node-a", "node-b"] | None = Field(
         default=None, description="scope=node 时必填；scope=slot 时指定在哪个节点上模拟读故障（默认 node-b）"
@@ -40,6 +48,10 @@ class FaultRequest(BaseModel):
     def _check_scope_fields(self) -> FaultRequest:
         if self.scope == "slot" and self.slot is None:
             raise ValueError("scope='slot' 时必须提供 slot（0..16383）")
+        if self.scope == "ledger" and self.mode not in {"block_write", "fail_commit", "clear"}:
+            raise ValueError("scope='ledger' 仅支持 mode=block_write / fail_commit / clear")
+        if self.scope != "ledger" and self.mode in {"block_write", "fail_commit"}:
+            raise ValueError("mode=block_write / fail_commit 仅用于 scope='ledger'")
         return self
 
 
@@ -103,7 +115,13 @@ class KeyOperationResult(BaseModel):
     slot: int
     key: str
     action: Literal["replicate", "delete_source"]
-    outcome: str = Field(..., description="replicated/already_replicated/updated/deleted")
+    outcome: str = Field(
+        ...,
+        description=(
+            "replicated/already_replicated/updated/deleted/already_deleted；"
+            "already_deleted=同一次删源的重复提交，幂等回放且不重复记成功流水"
+        ),
+    )
     source_present: bool
     target_present: bool
     value_match: bool | None = None

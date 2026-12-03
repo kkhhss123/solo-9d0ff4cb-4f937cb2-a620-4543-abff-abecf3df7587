@@ -14,7 +14,9 @@
   5. 复制后删源 -> target_only；
   6. 整槽复制/整槽删源的守卫拦截；
   7. 单槽待查 + 其余槽正常；
-  8. 审计事件有记录。
+  8. 审计事件有记录；
+  9. 删源原子性：台账写失败 503 且现场保留、解除后重试成功、重复提交幂等；
+  10. 提交中断（一次性提交失败）后重试幂等续做、成功流水唯一。
 """
 from __future__ import annotations
 
@@ -196,6 +198,80 @@ def main() -> int:
     status, events, _ = request("GET", "/api/audit/events?limit=50")
     actions = {e["action"] for e in events["events"]}
     check("审计包含 drill_fault 注入/解除事件", "drill_fault" in actions, str(actions))
+
+    print("-- 删源原子性：台账写入失败保留现场，解除后重试成功 --")
+    request("POST", "/api/drill/reset", {})
+    # 复制整槽并逐键删源，使槽 4877 只剩 meta 一个源键（最后一键要带槽位切换）
+    request("POST", f"/api/slots/{target_slot}/replicate")
+    for k in ("order:{batch-001}:items", "order:{batch-001}:payment", "order:{batch-001}:shipping"):
+        request("POST", "/api/migration/delete-source", {"key": k})
+    status, inv, _ = request("GET", f"/api/inventory/slots/{target_slot}")
+    entry = find_slot(inv, target_slot)
+    check("删源原子性前置：槽内只剩 1 个源键", entry["counts"]["source_total"] == 1, str(entry["counts"]))
+    status, health0, _ = request("GET", "/health")
+    version_before = health0["cluster_version"]
+
+    # 注入台账持续写故障
+    status, fault, _ = request("POST", "/api/drill/faults",
+                               {"scope": "ledger", "mode": "block_write"})
+    check("注入台账写故障 -> 200", status == 200 and
+          any(f.get("scope") == "ledger" for f in fault["active_faults"]), str(fault)[:200])
+    status, err, _ = request("POST", "/api/migration/delete-source", {"key": key_meta})
+    check("台账写失败删源 -> 503 ledger_unavailable 且标记可重试",
+          status == 503 and err.get("error") == "ledger_unavailable" and err.get("retryable") is True,
+          f"status={status} body={err}")
+    status, src_keys, _ = request("GET", f"/api/keys?node=node-a&key={urllib.parse.quote(key_meta)}")
+    check("台账失败后源键保留", src_keys["count"] == 1, str(src_keys)[:200])
+    status, health1, _ = request("GET", "/health")
+    check("台账失败后版本不变", health1["cluster_version"] == version_before,
+          f"{health1['cluster_version']} != {version_before}")
+    status, events_fail, _ = request("GET", f"/api/audit/events?key={urllib.parse.quote(key_meta)}")
+    check("台账失败后无成功流水",
+          all(not (e["action"] == "delete_source" and e["result"] == "deleted")
+              for e in events_fail["events"]), str(events_fail)[:200])
+
+    # 解除故障后重试：删源成功，最后一键连同槽位切换一起入账
+    request("DELETE", "/api/drill/faults")
+    status, dele, _ = request("POST", "/api/migration/delete-source", {"key": key_meta})
+    check("故障解除后重试删源 -> 200 deleted",
+          status == 200 and dele["outcome"] == "deleted" and dele["cluster_version"] == version_before + 1,
+          str(dele))
+    status, inv, _ = request("GET", f"/api/inventory/slots/{target_slot}")
+    entry = find_slot(inv, target_slot)
+    check("重试后槽位切换 target_owned 且源端清空",
+          entry["phase"] == "target_owned" and entry["counts"]["source_total"] == 0, str(entry["counts"]))
+    status, events_ok, _ = request("GET", f"/api/audit/events?key={urllib.parse.quote(key_meta)}")
+    deleted_events = [e for e in events_ok["events"]
+                      if e["action"] == "delete_source" and e["result"] == "deleted"]
+    check("同一次删源只记一次成功流水", len(deleted_events) == 1, str(deleted_events))
+
+    # 重复提交：幂等回放，不新增版本/流水
+    status, replay, _ = request("POST", "/api/migration/delete-source", {"key": key_meta})
+    check("重复提交 -> 200 already_deleted 幂等回放",
+          status == 200 and replay["outcome"] == "already_deleted"
+          and replay["cluster_version"] == version_before + 1, str(replay))
+    status, events_replay, _ = request("GET", f"/api/audit/events?key={urllib.parse.quote(key_meta)}")
+    check("幂等回放后成功流水仍只有一条",
+          len([e for e in events_replay["events"]
+               if e["action"] == "delete_source" and e["result"] == "deleted"]) == 1)
+
+    print("-- 提交中断（一次性提交失败）：重试幂等续做 --")
+    request("POST", "/api/drill/reset", {})
+    request("POST", "/api/migration/replicate", {"key": key_meta})
+    status, armed, _ = request("POST", "/api/drill/faults",
+                               {"scope": "ledger", "mode": "fail_commit"})
+    check("装填一次性提交失败 -> 200", status == 200, str(armed)[:200])
+    status, err2, _ = request("POST", "/api/migration/delete-source", {"key": key_meta})
+    check("提交途中失败 -> 503", status == 503 and err2.get("error") == "ledger_unavailable", str(err2))
+    status, src_after, _ = request("GET", f"/api/keys?node=node-a&key={urllib.parse.quote(key_meta)}")
+    check("提交中断后源端已无该键（删除已落盘）", src_after["count"] == 0, str(src_after)[:200])
+    # 一次性故障自动解除：重试续做，只补一条流水
+    status, resume, _ = request("POST", "/api/migration/delete-source", {"key": key_meta})
+    check("中断后重试 -> 200 deleted 幂等续做", status == 200 and resume["outcome"] == "deleted", str(resume))
+    status, events_resume, _ = request("GET", f"/api/audit/events?key={urllib.parse.quote(key_meta)}")
+    check("续做后成功流水恰好一条",
+          len([e for e in events_resume["events"]
+               if e["action"] == "delete_source" and e["result"] == "deleted"]) == 1)
 
     print(f"\n== 全部 {_passed} 项检查通过：{BASE_URL} ==")
     return 0

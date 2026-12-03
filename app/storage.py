@@ -40,6 +40,18 @@ class StoreUnavailable(RuntimeError):
         super().__init__(f"inventory of {node} ({scope}) unverifiable: {reason}")
 
 
+class LedgerUnavailable(RuntimeError):
+    """台账（control.sqlite3）写入失败：删源协调事务无法落盘。
+
+    删源流程依赖台账里的“删源意向流水”做崩溃恢复与幂等，台账不可写时
+    接口必须报错且不得产生任何半截状态（源键保留、版本/槽位/成功流水不动）。
+    """
+
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"control ledger unavailable: {reason}")
+
+
 @dataclass(frozen=True)
 class KeyRow:
     key: str
@@ -326,7 +338,13 @@ def _sql_string(value: str) -> str:
 
 
 class ControlStore:
-    """演练台账：版本号、槽位登记、事件流水（独立 control.sqlite3）。"""
+    """演练台账：版本号、槽位登记、事件流水（独立 control.sqlite3）。
+
+    删源协调事务（见 :class:`app.services.Drill`）额外使用 ``delete_journal``：
+    每个删源键先写入一行 ``state='pending'`` 的持久化意向，提交成功后转为
+    ``'committed'``。服务重启或接口重试据此恢复，保证每个键只可能处于完整的
+    提交前/提交后状态，且同一次删源只产生一条成功流水（幂等）。
+    """
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -363,6 +381,16 @@ class ControlStore:
             );
             CREATE INDEX IF NOT EXISTS idx_events_slot ON events(slot);
             CREATE INDEX IF NOT EXISTS idx_events_key ON events(key);
+            CREATE TABLE IF NOT EXISTS delete_journal (
+                key         TEXT PRIMARY KEY,
+                slot        INTEGER NOT NULL,
+                state       TEXT NOT NULL,
+                will_cutover INTEGER NOT NULL DEFAULT 0,
+                value_sha256 TEXT,
+                created_at  TEXT NOT NULL,
+                updated_at  TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_journal_slot ON delete_journal(slot);
             """
         )
         self._conn.execute(
@@ -371,9 +399,44 @@ class ControlStore:
         )
         self._conn.commit()
 
+        # —— 演练故障开关：模拟台账写入失败 ——
+        # write_fault：所有台账写方法一律抛 LedgerUnavailable（持续故障，
+        #   直到显式解除）；用于复现“台账写入失败、源键必须保留、可重试”。
+        # fail_next_commit：只让下一次“删源提交（阶段三）”失败一次，
+        #   随后自动复位；用于复现提交途中故障/重启恢复。
+        self.write_fault = False
+        self.fail_next_commit = False
+
+    def _check_writable(self) -> None:
+        if self.write_fault:
+            raise LedgerUnavailable("simulated ledger write fault (block_write)")
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    # ------------------------------------------------------------- fault drill
+    def set_write_fault(self, enabled: bool) -> None:
+        with self._lock:
+            self.write_fault = bool(enabled)
+
+    def arm_commit_failure(self) -> None:
+        """让下一次删源提交（commit_delete_intention）失败一次后自动解除。"""
+        with self._lock:
+            self.fail_next_commit = True
+
+    def clear_faults(self) -> None:
+        with self._lock:
+            self.write_fault = False
+            self.fail_next_commit = False
+
+    def fault_state(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "store": "control",
+                "write_fault": self.write_fault,
+                "fail_next_commit": self.fail_next_commit,
+            }
 
     # ------------------------------------------------------------------ meta
     def get_version(self) -> int:
@@ -385,6 +448,7 @@ class ControlStore:
 
     def bump_version(self) -> int:
         with self._lock:
+            self._check_writable()
             self._conn.execute(
                 "UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = 'cluster_version'"
             )
@@ -393,12 +457,17 @@ class ControlStore:
 
     def reset(self) -> None:
         with self._lock:
+            self._check_writable()
             self._conn.execute("DELETE FROM events")
             self._conn.execute("DELETE FROM slot_registry")
+            self._conn.execute("DELETE FROM delete_journal")
             self._conn.execute(
                 "UPDATE meta SET value = '0' WHERE key = 'cluster_version'"
             )
             self._conn.commit()
+            # 复位同时清掉演练故障开关，保证复位后现场干净
+            self.write_fault = False
+            self.fail_next_commit = False
 
     # ------------------------------------------------------------ slot registry
     def upsert_slot(
@@ -415,6 +484,7 @@ class ControlStore:
         ts = now_iso()
         effective_state = state or "source_owned"
         with self._lock:
+            self._check_writable()
             row = self._conn.execute(
                 "SELECT slot, migration_started_at, cutover_at, state FROM slot_registry WHERE slot = ?",
                 (slot,),
@@ -505,6 +575,7 @@ class ControlStore:
         import json
 
         with self._lock:
+            self._check_writable()
             cur = self._conn.execute(
                 """
                 INSERT INTO events (ts, slot, key, action, result, version, detail)
@@ -556,3 +627,164 @@ class ControlStore:
                         pass
                 out.append(item)
             return out
+
+    # ------------------------------------------------------------ delete journal
+    def insert_delete_intention(
+        self,
+        slot: int,
+        key: str,
+        value_sha256: str,
+        will_cutover: bool,
+    ) -> None:
+        """协调事务阶段一：持久化一条 ``pending`` 删源意向。
+
+        意向落盘后删源才允许继续；因此台账不可写时会在动源键之前就报错，
+        源键与既有版本/槽位/流水全部保留。
+        """
+        ts = now_iso()
+        with self._lock:
+            self._check_writable()
+            self._conn.execute(
+                """
+                INSERT INTO delete_journal
+                    (key, slot, state, will_cutover, value_sha256, created_at, updated_at)
+                VALUES (?, ?, 'pending', ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    slot = excluded.slot,
+                    state = 'pending',
+                    will_cutover = excluded.will_cutover,
+                    value_sha256 = excluded.value_sha256,
+                    updated_at = excluded.updated_at
+                """,
+                (key, slot, 1 if will_cutover else 0, value_sha256, ts, ts),
+            )
+            self._conn.commit()
+
+    def get_delete_intention(self, key: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM delete_journal WHERE key = ?", (key,)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_pending_intentions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM delete_journal WHERE state = 'pending' ORDER BY created_at, key"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def abort_delete_intention(self, key: str) -> None:
+        """阶段二（源端删除）失败：撤销意向，使本次删源回到完整的提交前状态。"""
+        with self._lock:
+            self._check_writable()
+            self._conn.execute("DELETE FROM delete_journal WHERE key = ?", (key,))
+            self._conn.commit()
+
+    def commit_delete_intention(
+        self,
+        slot: int,
+        key: str,
+        value_match: bool,
+        source_keys_remaining: int,
+    ) -> int:
+        """协调事务阶段三：台账一次性入账（单事务）。
+
+        同一事务内完成：版本 +1、（最后一个源键时）槽位切换 target_owned、
+        意向转 committed、写一条 ``delete_source/deleted`` 成功流水。
+        任一步失败整体回滚——意向保持 pending，重启或重试时幂等续做，
+        成功流水因此对同一次删源只会出现一条。
+
+        返回入账后的 ``cluster_version``。
+        """
+        import json
+
+        with self._lock:
+            self._check_writable()
+            if self.fail_next_commit:
+                # 演练注入：模拟“提交途中”台账写失败（仅一次，自动复位开关）。
+                # 不修改任何数据；意向仍是 pending，等价于进程在 COMMIT 前退出。
+                self.fail_next_commit = False
+                raise LedgerUnavailable("simulated failure during delete commit (one-shot)")
+            try:
+                self._conn.execute("BEGIN")
+                self._conn.execute(
+                    "UPDATE meta SET value = CAST(value AS INTEGER) + 1 "
+                    "WHERE key = 'cluster_version'"
+                )
+                row = self._conn.execute(
+                    "SELECT will_cutover FROM delete_journal WHERE key = ?", (key,)
+                ).fetchone()
+                will_cutover = bool(row is not None and row["will_cutover"])
+                ts = now_iso()
+                if will_cutover:
+                    # 槽位切换与本次删源在同一事务入账
+                    self._conn.execute(
+                        """
+                        INSERT INTO slot_registry
+                            (slot, source_node, target_node, state,
+                             migration_started_at, cutover_at, note, updated_at)
+                        VALUES (?, ?, ?, 'target_owned', NULL, ?, NULL, ?)
+                        ON CONFLICT(slot) DO UPDATE SET
+                            state = 'target_owned',
+                            cutover_at = excluded.cutover_at,
+                            updated_at = excluded.updated_at
+                        """,
+                        (slot, NODE_SOURCE, NODE_TARGET, ts, ts),
+                    )
+                self._conn.execute(
+                    "UPDATE delete_journal SET state = 'committed', updated_at = ? WHERE key = ?",
+                    (ts, key),
+                )
+                version = self._conn.execute(
+                    "SELECT CAST(value AS INTEGER) AS v FROM meta "
+                    "WHERE key = 'cluster_version'"
+                ).fetchone()["v"]
+                self._conn.execute(
+                    """
+                    INSERT INTO events (ts, slot, key, action, result, version, detail)
+                    VALUES (?, ?, ?, 'delete_source', 'deleted', ?, ?)
+                    """,
+                    (
+                        ts,
+                        slot,
+                        key,
+                        version,
+                        json.dumps(
+                            {
+                                "value_match": value_match,
+                                "source_keys_remaining_in_slot": source_keys_remaining,
+                                "cutover": will_cutover,
+                                "deduplicated": False,
+                            },
+                            ensure_ascii=False,
+                            sort_keys=True,
+                        ),
+                    ),
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+                raise
+            return int(version)
+
+    def get_deleted_event(self, key: str) -> dict[str, Any] | None:
+        """取该键最近一条删源成功流水（用于重复提交的幂等回放）。"""
+        import json
+
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM events WHERE key = ? AND action = 'delete_source' "
+                "AND result = 'deleted' ORDER BY id DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            if row is None:
+                return None
+            item = dict(row)
+            if item.get("detail"):
+                try:
+                    item["detail"] = json.loads(item["detail"])
+                except json.JSONDecodeError:
+                    pass
+            return item

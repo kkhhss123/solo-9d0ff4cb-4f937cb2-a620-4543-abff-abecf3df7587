@@ -33,7 +33,7 @@ from .models import (
     SlotSummary,
 )
 from .services import Drill, DrillError
-from .storage import StoreUnavailable
+from .storage import LedgerUnavailable, StoreUnavailable
 
 TAGS = [
     {"name": "01-总览", "description": "健康检查、双节点库存概览、槽位清单"},
@@ -100,6 +100,20 @@ def create_app(drill: Drill | None = None) -> FastAPI:
                 "message": str(exc),
                 "node": exc.node,
                 "slot": exc.slot,
+            },
+        )
+
+    @app.exception_handler(LedgerUnavailable)
+    async def _handle_ledger_unavailable(_request: Request, exc: LedgerUnavailable) -> JSONResponse:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "ledger_unavailable",
+                "message": (
+                    "台账写入失败：本次删源未生效，源键与原有槽位状态、版本及成功流水均保留，"
+                    f"故障解除后可原样重试。底层原因：{exc.reason}"
+                ),
+                "retryable": True,
             },
         )
 
@@ -204,7 +218,7 @@ def create_app(drill: Drill | None = None) -> FastAPI:
         "/api/migration/delete-source",
         response_model=KeyOperationResult,
         tags=["03-迁槽步骤"],
-        summary="步骤二：删除源键（目标端无键则 409 拒绝）",
+        summary="步骤二：删除源键（目标端无键则 409；源删/版本/流水/槽位切换原子入账，失败可重试）",
     )
     def delete_source_key(
         payload: DeleteSourceRequest, drill: Drill = Depends(get_drill)
@@ -283,9 +297,10 @@ def create_app(drill: Drill | None = None) -> FastAPI:
     @app.delete(
         "/api/drill/faults",
         tags=["04-演练数据与故障"],
-        summary="解除全部故障注入",
+        summary="解除全部故障注入（含节点读故障与台账写故障）",
     )
     def clear_all_faults(drill: Drill = Depends(get_drill)) -> dict:
+        drill.apply_fault(scope="ledger", mode="clear")
         return drill.apply_fault(scope="node", mode="clear")
 
     # -------------------------------------------------------------------- index
@@ -397,10 +412,19 @@ curl -s -X POST http://localhost:8000/api/slots/4877/delete-source
 curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: application/json' \
   -d '{"scope":"slot","slot":4877,"node":"node-b","mode":"block_read"}'
 curl -s http://localhost:8000/api/inventory | python3 -m json.tool
-curl -s -X DELETE http://localhost:8000/api/drill/faults</pre>
+curl -s -X DELETE http://localhost:8000/api/drill/faults
+
+# 8) 删源原子性演练：台账写故障期间删源 -> 503 且源键/版本/槽位/流水全保留
+curl -s -X POST http://localhost:8000/api/drill/faults -H 'Content-Type: application/json' \
+  -d '{"scope":"ledger","mode":"block_write"}'
+curl -s -i -X POST http://localhost:8000/api/migration/delete-source \
+  -H 'Content-Type: application/json' -d '{"key":"order:{batch-001}:meta"}'   # 503 ledger_unavailable
+curl -s -X DELETE http://localhost:8000/api/drill/faults                       # 解除后重试即可成功</pre>
 
   <div class="toolbar">
     <button class="act" onclick="faultSlot(4877,'block_read')">注入槽 4877 待查</button>
+    <button class="act" onclick="ledgerFault('block_write')">注入台账写故障（删源可重试）</button>
+    <button class="act" onclick="ledgerFault('fail_commit')">装填一次性提交失败</button>
     <button class="act" onclick="clearFaults()">解除全部故障</button>
     <button class="act danger" onclick="resetDrill()">重置演练</button>
   </div>
@@ -481,6 +505,14 @@ async function faultSlot(slot, mode){
   try{ await api('/api/drill/faults',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({scope:'slot',slot,node:'node-b',mode})});
     toast(`槽 ${slot} 已标记为无法核实`); await loadAll(); }catch(e){ toast(e.message,false); }
+}
+async function ledgerFault(mode){
+  try{ await api('/api/drill/faults',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({scope:'ledger',mode})});
+    toast(mode==='block_write'
+      ? '台账写故障已注入：此时删源会 503 且保留源键，解除故障后可重试'
+      : '已装填一次性提交失败：下一次删源将在台账提交处中断（重启/重试可恢复）');
+    await loadAll(); }catch(e){ toast(e.message,false); }
 }
 async function clearFaults(){
   try{ await api('/api/drill/faults',{method:'DELETE'}); toast('故障已全部解除'); await loadAll(); }

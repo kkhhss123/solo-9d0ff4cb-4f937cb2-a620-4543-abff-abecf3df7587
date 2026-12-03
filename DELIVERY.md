@@ -1,6 +1,6 @@
 # 交付报告：Redis Cluster 扩槽迁槽双节点演练
 
-- 交付日期：2026-12-03
+- 交付日期：2026-12-03（同日增量修复“删源原子性”问题，见第 6 节）
 - 分支：`main`（工作区新增文件，未提交 git commit；见文末“交付核对”）
 - 形态：FastAPI 单服务 + Docker Compose；进程内模拟两个逻辑节点，各持一个 SQLite 库存
 - 入口：`docker compose up --build` 后访问 <http://localhost:8000/docs>
@@ -64,11 +64,12 @@
 - **复制** `replicate_key`：从 node-a 读键 → 原样写入 node-b（值字符串 + sha256），
   源端一行不动；目标已存在且校验和相同则返回 `already_replicated`（幂等）；
   首次复制把槽台账置为 `migrating` 并递增 `cluster_version`、写事件。
-- **删源** `delete_source_key`：
-  1. 源键不存在 → `404 source_key_missing`；
+- **删源** `delete_source_key`（第 6 节已重构为三阶段协调事务，跨库原子且可恢复）：
+  1. 源键不存在且无成功流水 → `404 source_key_missing`；曾成功删过 → `already_deleted` 幂等回放；
   2. 目标无键 → **`409 target_key_missing`**，不删除、写 `blocked_target_missing` 事件；
   3. `require_value_match=true` 且两端 sha256 不一致 → `409 target_value_mismatch`；
-  4. 通过守卫后删源、版本 +1；若该槽源端已无键，台账置 `target_owned` 并记 `cutover_at`。
+  4. 通过守卫后按“意向落盘 → 源端删除 → 台账单事务入账（版本 +1、最后一键切槽、成功流水）”执行，
+     台账失败回滚保留现场、重启自动恢复、重复提交只记一次成功。
 - **整槽**端点逐键复用上述单键逻辑（RLock 可重入）：整槽删源把被守卫拦下的键
   汇总到 `blocked:[{key,reason,message}]`，已删的进 `succeeded`，不会因一个键未复制而中断。
 - 每次操作都写 `events` 流水（动作、结果、版本、槽、键、明细 JSON），
@@ -275,6 +276,102 @@ normal slot example: 2007 source_owned {'source_only': 1, 'target_only': 0, 'bot
   卷 `['drill-data']`；`bash -n scripts/smoke.sh` 通过；两个脚本均已加可执行位。
 - 依赖在全新 venv 中按 `requirements.txt` / `requirements-dev.txt` 安装成功
   （fastapi 0.115.6、uvicorn 0.34.0、pydantic 2.10.4、pytest 8.3.4、httpx 0.28.1）。
+
+---
+
+## 6. 增量修复：删源流程的跨库原子性（本次任务）
+
+### 6.1 缺陷复现与根因
+
+原 `Drill.delete_source_key` 的写顺序是“先删源键、再写台账”，且每一步各自独立
+`commit` 到不同的 SQLite 文件：
+
+```
+node-a DELETE key 并 commit  →  control bump_version / mark_cutover / record_event
+```
+
+台账（control.sqlite3）写入失败时，接口报错，但**源键已经被提交删除且无法回滚**；
+随后版本未递增、槽位未切换、成功流水未记录，重试又因源键查不到而直接 404
+`source_key_missing`——正好对应值班场景“槽里只剩最后一个源键时发起删源，台账写入失败，
+源端已经查不到这个键”的撕裂现场。复现脚本（修复前实测）输出：
+
+```
+接口报错（符合预期）: OperationalError: simulated ledger disk I/O error
+故障后源端能否查到键: 不能（已被删！）
+故障后版本: 7（未递增）  槽位: migrating（未切换）  成功流水条数: 0
+重试失败: source_key_missing - 源节点 node-a 中不存在键 ...
+```
+
+根因：三个 SQLite 文件（node-a / node-b / control）没有任何协调机制，
+跨库操作不是原子的，也没有崩溃恢复与幂等保障。
+
+### 6.2 修复方案：持久化删源意向 + 三阶段协调事务
+
+在台账库新增 `delete_journal` 表（`key` 主键、`state ∈ pending|committed`、
+`will_cutover`、校验和与时间戳），由台账充当事务协调者。每个键的一次删源改为：
+
+| 阶段 | 动作（均在 `Drill.lock` 内） | 失败后果 |
+|---|---|---|
+| 一·意向落盘 | `insert_delete_intention` 写 `pending` 并提交 | 台账不可写直接 503，**源键尚未触碰**，现场完整 |
+| 二·源端删除 | node-a 单库事务 `DELETE` | 撤销意向（abort），回到完整提交前状态 |
+| 三·台账入账 | **单个 control 事务**内：版本 +1、（最后一键）槽位切 `target_owned`、意向转 `committed`、写一条 `deleted` 流水 | 整事务回滚，意向保持 `pending`，等待重启/重试幂等续做 |
+
+配套机制：
+
+- **启动恢复** `_recover_pending_intentions_locked`：扫描 `pending` 意向——源键还在则
+  撤销（完整提交前），源键已删则幂等补阶段三（完整提交后）。每个键重启后只可能处于
+  完整的提交前/提交后状态。
+- **幂等**：意向主键保证一次删源只有一条成功流水；对已提交删源再次调用返回
+  `outcome=already_deleted`，不新增版本/流水；对从未存在过的键仍返回 404。
+- **故障注入扩展**：`POST /api/drill/faults` 新增 `scope=ledger`，支持
+  `mode=block_write`（持续台账写失败）与 `fail_commit`（仅下一次阶段三提交失败一次，
+  模拟提交途中退出）；`DELETE /api/drill/faults` 一并解除。
+- **崩溃钩子**：`DRILL_CRASH_POINT=after_intention|after_source_delete` 让删源在
+  指定阶段 `os._exit(87)`，配合 `scripts/crash_driver.py` 做真实进程级重启演练。
+- 规则全部保留：目标键检查 409、可选 `require_value_match` 值校验 409、
+  整槽逐键处理（未满足者进 `blocked`，每键独立原子，中断后整槽重试即可续做）。
+
+### 6.3 改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `app/storage.py` | 新增 `LedgerUnavailable`；`ControlStore` 新增 `delete_journal` 表、台账写故障开关、`insert/get/list_pending/abort/commit_delete_intention`、`get_deleted_event`；所有台账写方法加可写性守卫；`reset` 同时清 journal 与故障开关 |
+| `app/services.py` | 重写 `delete_source_key` 为三阶段协调事务；新增启动恢复、崩溃钩子、pending 续做、幂等回放；`apply_fault/fault_state/active_faults` 支持 ledger 范围 |
+| `app/models.py` | `FaultRequest` 扩展 `scope=ledger` 与 `block_write/fail_commit` 模式并加校验；`KeyOperationResult.outcome` 补充 `already_deleted` 语义 |
+| `app/main.py` | 新增 `LedgerUnavailable` 503 处理器（标 `retryable`）；`DELETE /faults` 同时清台账故障；首页面板加两个台账故障按钮与 curl 示例；删源端点 summary 更新 |
+| `tests/test_delete_atomicity.py` | **新增 11 个用例**：正常原子删源/切槽、台账写失败保留现场与 HTTP 503、阶段三失败续做、两个崩溃点的子进程重启恢复、最后一键崩溃后切槽恢复、重复提交幂等、守卫保留、整槽逐键可恢复 |
+| `scripts/crash_driver.py` | 新增：子进程崩溃驱动（`os._exit` 模拟提交途中退出） |
+| `scripts/smoke.py` | 端到端断言由 27 项扩到 **43 项**，新增台账失败重试、一次性提交失败续做、幂等回放 |
+| `README.md` | 新增“删源的原子性是怎么保证的”章节与手工验证 curl |
+
+### 6.4 本次实测结果（本机真实执行）
+
+1. **全量 pytest：38/38 通过**（原 27 + 新增 11），多轮稳定：
+   `38 passed, 3 warnings in ~12s`（warning 为 starlette/websockets 弃用提示，与逻辑无关）。
+2. **真实 uvicorn + smoke.py：43/43 PASS**，新增断言包括：
+   - 台账 `block_write` 期间删源 → `503 ledger_unavailable`、源键保留、版本不变、无成功流水；
+   - 解除故障重试 → `deleted`、槽位 `target_owned`、成功流水恰好 1 条；
+   - 重复提交 → `already_deleted` 且版本/流水不再增加；
+   - `fail_commit` 后源键已删而台账未入账，重试幂等续做、流水唯一。
+3. **进程级崩溃重启（子进程 + SQLite 直查数据卷）**：
+   - `after_intention` 崩溃：重启后 pending 意向被撤销、源键仍在，重新删源成功且只 1 条流水；
+   - `after_source_delete` 崩溃（最后一键）：重启后自动补入账，槽位 `target_owned`、
+     `cutover_at` 落盘、1 条流水、意向 `committed`；再次重启状态稳定、无 pending 残留。
+4. **缺陷复现对照**：6.1 的复现脚本在修复后输出全部符合预期（现场保留 → 重试成功 →
+   切槽 → 重复提交 `already_deleted`）。
+5. `ruff check app tests scripts/smoke.py scripts/crash_driver.py` → **All checks passed**；
+   全部 Python 文件 `py_compile` 通过；`GET /docs` 实测 200，OpenAPI 含新故障模式。
+
+### 6.5 未完成项 / 边界说明
+
+- 本沙箱无 Docker 守护进程，compose 实际构建仍未在本机执行（同第 4 节）；数据卷结构
+  未变（仅 control 库幂等加表），复用既有命名卷 `redis-slot-drill-data` 可直接启动，
+  旧数据卷首次打开自动迁移。
+- 复制（replicate）流程仍沿用原“逐库独立提交”实现，本次未纳入协调事务；其失败不涉及
+  源键删除，风险面与本次缺陷不同，作为后续增强项。
+- 协调事务的作用域仍是单进程（单 uvicorn worker 前提不变）；多 worker 部署需要
+  跨进程协调器。
+- 崩溃钩子与台账故障是演练开关（内存态/环境变量），不面向生产流量。
 
 ---
 

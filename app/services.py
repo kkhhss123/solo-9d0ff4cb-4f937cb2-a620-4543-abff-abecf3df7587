@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import uuid
@@ -41,6 +42,7 @@ from .redis_slots import key_slot, validate_slot
 from .seed import SEED_KEYS, seed_slot_plan
 from .storage import (
     ControlStore,
+    LedgerUnavailable,
     NodeStore,
     PairSnapshot,
     StoreUnavailable,
@@ -72,6 +74,41 @@ class Drill:
         self.lock = threading.RLock()
         # 测试用：在快照构建中插入延时（秒），默认关闭。
         self.debug_snapshot_delay = 0.0
+        # 测试用：模拟“提交途中进程退出”的一次性崩溃钩子（也可用环境变量驱动，
+        # 见 _crash_hook）。取值 None / "after_intention" / "after_source_delete"。
+        self.debug_crash_point: str | None = os.environ.get("DRILL_CRASH_POINT") or None
+        # 启动恢复：把上次进程遗留的 pending 删源意向收敛到确定状态。
+        self._recover_pending_intentions_locked()
+
+    # ------------------------------------------------------------- crash/recovery
+    def _crash_hook(self, point: str) -> None:
+        """测试钩子：在删源协调事务的指定阶段模拟进程立即退出（os._exit）。"""
+        if self.debug_crash_point == point:
+            # 一次性钩子，避免恢复路径再次触发
+            self.debug_crash_point = None
+            os._exit(87)
+
+    def _recover_pending_intentions_locked(self) -> None:
+        """重启恢复：每个 pending 意向必须收敛为完整的提交前或提交后状态。
+
+        - 源键仍在：上次在源端删除前就中断（或源端删除已回滚），删除意向，
+          回到完整提交前状态，等待值班员重试；
+        - 源键已不在：源端删除已落盘而台账尚未入账，幂等续做阶段三，
+          成功流水只补一条（意向主键保证不会重复）。
+        """
+        for intention in self.control.list_pending_intentions():
+            key = intention["key"]
+            slot = int(intention["slot"])
+            if self.node_a.get_key(key) is not None:
+                self.control.abort_delete_intention(key)
+                continue
+            remaining = self.node_a.count_slot(slot)
+            self.control.commit_delete_intention(
+                slot=slot,
+                key=key,
+                value_match=True,
+                source_keys_remaining=remaining,
+            )
 
     # ------------------------------------------------------------------ lifecycle
     def close(self) -> None:
@@ -111,7 +148,7 @@ class Drill:
         with self.lock:
             self.node_a.reset_data()
             self.node_b.reset_data()
-            self.control.reset()
+            self.control.reset()  # 同时清空 delete_journal 与台账故障开关
             self.node_a.clear_faults()
             self.node_b.clear_faults()
             summary = self._seed_locked()
@@ -226,11 +263,36 @@ class Drill:
             return result
 
     def delete_source_key(self, key: str, require_value_match: bool = False) -> KeyOperationResult:
-        """第二步：删除源节点上的键。守卫：目标端必须已有该键。"""
+        """第二步：删除源节点上的键。守卫：目标端必须已有该键。
+
+        原子性（跨 node-a / control 两个 SQLite 库的协调事务）：
+
+        1. **阶段一·意向落盘**：先在台账 ``delete_journal`` 写一条 ``pending``
+           删源意向并提交。台账不可写时直接报错，源键、版本、槽位、成功流水
+           全部原样保留，故障解除后可原样重试。
+        2. **阶段二·源端删除**：删除 node-a 上的键（单库事务）。若删除失败，
+           撤销意向，回到完整提交前状态。
+        3. **阶段三·台账入账**：在台账的**单个事务**里同时完成版本 +1、
+           （槽内最后一个源键时）槽位切换 ``target_owned``、意向转
+           ``committed``、写一条成功流水。任一步失败整体回滚，意向保持
+           ``pending``，重启或重试时幂等续做。
+
+        因此每个键只可能处于完整的提交前或提交后状态；对同一次删源重复
+        提交只记一次成功（再次调用返回 ``already_deleted`` 幂等回放）。
+        """
         slot = key_slot(key)
         with self.lock:
+            # ---- 幂等/恢复快路径：该键已有删源意向（上次提交中断后重试或重启续做）
+            intention = self.control.get_delete_intention(key)
+            if intention is not None and intention["state"] == "pending":
+                return self._resume_pending_delete_locked(intention, require_value_match)
+
             src = self.node_a.get_key(key)
             if src is None:
+                # 源键查不到：区分“本次删源已提交过的幂等重放”与“本来就没有的键”
+                deleted_event = self.control.get_deleted_event(key)
+                if deleted_event is not None:
+                    return self._idempotent_replay_result(slot, key, deleted_event)
                 raise DrillError(
                     "source_key_missing",
                     f"源节点 node-a 中不存在键 {key!r}（可能已经删源）",
@@ -280,19 +342,53 @@ class Drill:
                     },
                 )
 
-            self.node_a.delete_key(key)
-            version = self.control.bump_version()
-            remaining_source = self.node_a.count_slot(slot)
-            if remaining_source == 0:
-                self.control.mark_cutover(slot)
-            self.control.record_event(
-                action="delete_source",
-                result="deleted",
-                version=version,
+            # 删的是不是槽内最后一个源键：决定阶段三是否要连同槽位切换一起入账
+            will_cutover = self.node_a.count_slot(slot) <= 1
+
+            # ---- 阶段一：删源意向先落盘（台账失败在此处就报错，源键尚未触碰）
+            self.control.insert_delete_intention(
                 slot=slot,
                 key=key,
-                detail={"value_match": value_match, "source_keys_remaining_in_slot": remaining_source},
+                value_sha256=src.value_sha256,
+                will_cutover=will_cutover,
             )
+            self._crash_hook("after_intention")
+
+            # ---- 阶段二：源端删除（独立单库事务，SQLite 保证原子）
+            try:
+                deleted = self.node_a.delete_key(key)
+            except sqlite3.Error as exc:
+                # 源端写失败：尽力撤销意向，回到提交前状态，接口报错可重试
+                self._safe_abort_intention(key)
+                raise DrillError(
+                    "source_store_unavailable",
+                    f"源节点库存删除键 {key!r} 失败，已保留源键并撤销删源意向，可重试：{exc}",
+                    503,
+                    {"key": key, "slot": slot},
+                ) from exc
+            if not deleted:
+                # 极端竞态下行已不存在：交给意向恢复路径判定，不自行记成功
+                self._safe_abort_intention(key)
+                raise DrillError(
+                    "source_key_missing",
+                    f"源节点 node-a 中不存在键 {key!r}（可能已经删源）",
+                    404,
+                    {"key": key, "slot": slot},
+                )
+            self._crash_hook("after_source_delete")
+
+            # ---- 阶段三：版本 +1 / 槽位切换 / 成功流水 单事务一起入账
+            # 若台账入账失败（sqlite3.Error / LedgerUnavailable）：源键已删但意向
+            # 仍是 pending。重启恢复或故障解除后重试本接口都会走
+            # _resume_pending_delete_locked 幂等续做，不会产生第二条成功流水。
+            remaining_source = self.node_a.count_slot(slot)
+            version = self.control.commit_delete_intention(
+                slot=slot,
+                key=key,
+                value_match=value_match,
+                source_keys_remaining=remaining_source,
+            )
+
             return self._op_result(
                 slot,
                 key,
@@ -303,6 +399,61 @@ class Drill:
                 version=version,
                 value_match=value_match,
             )
+
+    def _safe_abort_intention(self, key: str) -> None:
+        """阶段二失败后尽力撤销意向；台账也不可用时留给重启恢复处理。"""
+        try:
+            self.control.abort_delete_intention(key)
+        except (sqlite3.Error, LedgerUnavailable):
+            pass
+
+    def _resume_pending_delete_locked(
+        self, intention: dict[str, Any], require_value_match: bool
+    ) -> KeyOperationResult:
+        """续做一个 pending 删源意向（台账写入失败后重试 / 重启恢复的懒路径）。"""
+        key = intention["key"]
+        slot = int(intention["slot"])
+
+        if self.node_a.get_key(key) is not None:
+            # 源键还在：上次中断发生在源端删除生效之前 —— 回到提交前状态。
+            # 可选值校验仍需满足；目标键守卫也仍然保留。
+            self.control.abort_delete_intention(key)
+            return self.delete_source_key(key, require_value_match=require_value_match)
+
+        # 源键已不在：源端删除已落盘，只差台账入账 —— 幂等补阶段三（只补一次）。
+        remaining_source = self.node_a.count_slot(slot)
+        version = self.control.commit_delete_intention(
+            slot=slot,
+            key=key,
+            value_match=True,
+            source_keys_remaining=remaining_source,
+        )
+        tgt = self.node_b.get_key(key)
+        return self._op_result(
+            slot,
+            key,
+            "delete_source",
+            "deleted",
+            source_present=False,
+            target_present=tgt is not None,
+            version=version,
+            value_match=True,
+        )
+
+    def _idempotent_replay_result(
+        self, slot: int, key: str, deleted_event: dict[str, Any]
+    ) -> KeyOperationResult:
+        """同一次删源的重复提交：不新增任何写入，回放上次成功结果（只记一次成功）。"""
+        return self._op_result(
+            slot,
+            key,
+            "delete_source",
+            "already_deleted",
+            source_present=False,
+            target_present=self.node_b.get_key(key) is not None,
+            version=int(deleted_event["version"]),
+            value_match=(deleted_event.get("detail") or {}).get("value_match"),
+        )
 
     def replicate_slot(self, slot: int) -> SlotBulkResult:
         """整槽复制：把源端该槽的全部键逐个复制到目标（分步操作的批量入口）。"""
@@ -363,6 +514,19 @@ class Drill:
         reason: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
+            if scope == "ledger":
+                # 台账写故障：不经过台账写入（故障期间 record_event 也会失败），
+                # 直接拨内存开关；解除时同样不依赖台账写入。
+                if mode == "clear":
+                    self.control.clear_faults()
+                elif mode == "block_write":
+                    self.control.set_write_fault(True)
+                elif mode == "fail_commit":
+                    self.control.arm_commit_failure()
+                else:  # pragma: no cover - 模型层已拦截
+                    raise DrillError("invalid_fault_request", f"ledger 不支持 mode={mode!r}", 422)
+                return self.fault_state()
+
             if mode == "clear":
                 if scope == "node" and node is not None:
                     self._store(node).set_node_read_fault(False)
@@ -404,6 +568,7 @@ class Drill:
         return {
             "node-a": self.node_a.fault_state(),
             "node-b": self.node_b.fault_state(),
+            "control": self.control.fault_state(),
             "active_faults": self.active_faults(),
         }
 
@@ -420,6 +585,16 @@ class Drill:
                     {"scope": "slot", "node": store.node_id, "slot": slot,
                      "reason": "simulated per-slot read fault"}
                 )
+        if self.control.write_fault:
+            faults.append(
+                {"scope": "ledger", "node": "control", "slot": None,
+                 "reason": "simulated ledger write fault (block_write)"}
+            )
+        if self.control.fail_next_commit:
+            faults.append(
+                {"scope": "ledger", "node": "control", "slot": None,
+                 "reason": "armed one-shot delete commit failure (fail_commit)"}
+            )
         return faults
 
     # ------------------------------------------------------------------ inventory
